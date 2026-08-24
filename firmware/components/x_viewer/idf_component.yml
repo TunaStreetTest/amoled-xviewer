@@ -1,0 +1,5 @@
+dependencies:
+  idf: ">=5.3"
+  # Brookesia brings LVGL with it; pinned loosely so the host project decides.
+  lvgl/lvgl: "~9.2.0"
+  espressif/esp-brookesia: "*"

@@ -1,0 +1,15 @@
+menu "X viewer"
+
+config X_VIEWER_BACKEND_URL
+    string "Backend base URL"
+    default "http://192.168.1.121:8091"
+    help
+        Base URL of the x-viewer backend leg. The device speaks only this
+        host -- never api.x.com.
+
+config X_VIEWER_FEED_COUNT
+    int "Posts held in RAM"
+    default 10
+    range 3 30
+
+endmenu

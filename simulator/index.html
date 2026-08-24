@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AMOLED X viewer — simulator</title>
+<style>
+  :root{ --w:368px; --h:448px; --accent:#1d9bf0; --heart:#f91880; }
+  *{ box-sizing:border-box; margin:0; padding:0; }
+  /* display: on .media/.nomedia/.screen would otherwise beat the hidden attribute. */
+  [hidden]{ display:none !important; }
+  body{
+    background:#15171a; color:#e7e9ea; min-height:100vh;
+    display:flex; flex-direction:column; align-items:center; gap:18px;
+    padding:28px 16px 40px;
+    font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  }
+  header{ text-align:center; }
+  header h1{ font-size:15px; font-weight:600; letter-spacing:.02em; }
+  header p{ font-size:12px; color:#8b98a5; margin-top:4px; }
+
+  /* The physical board: rounded black case around a 368x448 panel. */
+  .case{
+    width:calc(var(--w) + 28px); padding:14px; border-radius:30px;
+    background:linear-gradient(#2a2d31,#1b1d20);
+    box-shadow:0 18px 44px rgba(0,0,0,.6), inset 0 1px 0 rgba(255,255,255,.06);
+  }
+  .panel{
+    width:var(--w); height:var(--h); border-radius:18px; overflow:hidden;
+    background:#000; position:relative; touch-action:none; user-select:none;
+    cursor:grab;
+  }
+  .panel:active{ cursor:grabbing; }
+
+  /* Brookesia shell chrome: status bar + home indicator. */
+  .statusbar{
+    height:24px; padding:0 12px; display:flex; align-items:center;
+    justify-content:space-between; font-size:11px; color:#9aa4ad;
+    position:relative; z-index:3;
+  }
+  .homebar{
+    position:absolute; left:50%; transform:translateX(-50%); bottom:6px;
+    width:104px; height:4px; border-radius:2px; background:#3d444b; z-index:3;
+  }
+
+  .screen{ position:absolute; inset:0; display:flex; flex-direction:column; }
+  .screen[hidden]{ display:none; }
+
+  /* ---- Brookesia home: 112x112 tiles ---- */
+  .grid{
+    flex:1; display:grid; grid-template-columns:repeat(2,112px);
+    justify-content:center; align-content:start; gap:26px 32px; padding:30px 0 0;
+  }
+  .tile{ display:flex; flex-direction:column; align-items:center; gap:8px; cursor:pointer; }
+  .tile .ico{
+    width:112px; height:112px; border-radius:26px; display:grid; place-items:center;
+    font-size:44px; font-weight:700;
+    box-shadow:0 6px 16px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.1);
+  }
+  .tile.x   .ico{ background:linear-gradient(#20242a,#0a0c0e); color:#fff; }
+  .tile.em  .ico{ background:linear-gradient(#3a1206,#160603); color:#ff7a2f; }
+  .tile.set .ico{ background:linear-gradient(#23262b,#15171a); color:#9aa4ad; font-size:38px; }
+  .tile span{ font-size:11px; color:#c8cfd6; }
+  .tile.disabled{ opacity:.45; cursor:not-allowed; }
+
+  /* ---- X viewer app ---- */
+  .card{ flex:1; display:flex; flex-direction:column; padding:2px 14px 0; overflow:hidden; }
+  .who{ display:flex; align-items:baseline; gap:6px; padding:4px 0 6px; }
+  .who b{ font-size:13px; }
+  .who i{ font-style:normal; font-size:11px; color:#71767b; }
+  .media{
+    width:340px; height:203px; border-radius:12px; background:#0e1113;
+    object-fit:cover; display:block; flex:none;
+  }
+  .nomedia{
+    width:340px; height:64px; border-radius:12px; flex:none;
+    background:repeating-linear-gradient(135deg,#0d1013 0 8px,#101418 8px 16px);
+    display:grid; place-items:center; color:#4a545c; font-size:11px;
+  }
+  .text{
+    font-size:13px; line-height:1.4; margin-top:10px; color:#e7e9ea;
+    overflow:hidden; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:4;
+  }
+  .text.open{ -webkit-line-clamp:unset; overflow:auto; }
+  .foot{
+    margin-top:auto; padding:8px 0 16px; display:flex; align-items:center; gap:16px;
+    font-size:12px; color:#71767b;
+  }
+  .heart{
+    display:flex; align-items:center; gap:6px; cursor:pointer;
+    background:none; border:0; color:#71767b; font:inherit; padding:4px 2px;
+  }
+  .heart svg{ width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:2; }
+  .heart.on{ color:var(--heart); }
+  .heart.on svg{ fill:var(--heart); stroke:var(--heart); }
+  .heart.pulse svg{ animation:pop .28s ease; }
+  @keyframes pop{ 0%{transform:scale(1)} 45%{transform:scale(1.35)} 100%{transform:scale(1)} }
+  .dots{ display:flex; gap:4px; justify-content:center; padding-bottom:14px; }
+  .dots i{ width:5px; height:5px; border-radius:50%; background:#2f353b; }
+  .dots i.on{ background:#6b7580; }
+  .msg{ position:absolute; inset:0; display:grid; place-items:center; padding:24px;
+        text-align:center; font-size:12px; color:#8b98a5; z-index:4; background:#000; }
+  .msg[hidden]{ display:none; }
+  .toast{
+    position:absolute; left:50%; transform:translateX(-50%); bottom:26px;
+    background:#22262b; color:#e7e9ea; font-size:11px; padding:6px 12px;
+    border-radius:14px; z-index:5; opacity:0; transition:opacity .2s; pointer-events:none;
+    max-width:300px;
+  }
+  .toast.show{ opacity:1; }
+
+  .keys{ font-size:12px; color:#8b98a5; text-align:center; max-width:520px; }
+  .keys code{ background:#22262b; padding:2px 6px; border-radius:4px; color:#c8cfd6; }
+  .bar{ display:flex; gap:8px; }
+  button.act{
+    background:#22262b; color:#e7e9ea; border:1px solid #333940; border-radius:8px;
+    padding:7px 12px; font:inherit; font-size:12px; cursor:pointer;
+  }
+  button.act:hover{ background:#2b3037; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>AMOLED X viewer — simulator</h1>
+  <p>Pixel-true 368 × 448 · Waveshare ESP32-S3-Touch-AMOLED-1.8 V2 · same LAN contract as the firmware</p>
+</header>
+
+<div class="case">
+  <div class="panel" id="panel">
+
+    <!-- Brookesia home: the launcher owns this screen -->
+    <section class="screen" id="home">
+      <div class="statusbar"><span id="clock1">--:--</span><span>ESP-Brookesia</span></div>
+      <div class="grid">
+        <div class="tile x" id="openX"><div class="ico">𝕏</div><span>X viewer</span></div>
+        <div class="tile em disabled" title="Grok's app — issue #184"><div class="ico">◉</div><span>Ember</span></div>
+        <div class="tile set disabled"><div class="ico">⚙</div><span>Settings</span></div>
+      </div>
+      <div class="homebar"></div>
+    </section>
+
+    <!-- The app -->
+    <section class="screen" id="app" hidden>
+      <div class="statusbar"><span id="clock2">--:--</span><span id="acct">@…</span></div>
+      <div class="card">
+        <div class="who"><b id="who">@…</b><i id="when"></i></div>
+        <img class="media" id="media" alt="" hidden>
+        <div class="nomedia" id="nomedia" hidden>no media on this post</div>
+        <div class="text" id="text"></div>
+        <div class="foot">
+          <button class="heart" id="heart" title="like / unlike">
+            <svg viewBox="0 0 24 24"><path d="M12 21s-7.5-4.7-9.5-9A5.3 5.3 0 0 1 12 6.6 5.3 5.3 0 0 1 21.5 12c-2 4.3-9.5 9-9.5 9z"/></svg>
+            <span id="likes">0</span>
+          </button>
+          <span id="reposts">↺ 0</span>
+          <span id="idx" style="margin-left:auto"></span>
+        </div>
+      </div>
+      <div class="dots" id="dots"></div>
+      <div class="homebar"></div>
+    </section>
+
+    <div class="msg" id="msg">loading feed…</div>
+    <div class="toast" id="toast"></div>
+  </div>
+</div>
+
+<div class="keys">
+  <p><code>←</code> / <code>→</code> or drag sideways — previous / next post ·
+     <code>L</code> or tap the heart — like / unlike ·
+     <code>↑</code> from the bottom edge — Brookesia home</p>
+  <p style="margin-top:6px">Vertical navigation is deliberately <em>not</em> used for the feed: swipe-up-from-bottom belongs to the launcher.</p>
+</div>
+
+<div class="bar">
+  <button class="act" id="refresh">refresh feed</button>
+  <button class="act" id="gohome">home</button>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let posts = [], i = 0, busy = false;
+
+const tick = () => {
+  const t = new Date().toTimeString().slice(0,5);
+  $('clock1').textContent = t; $('clock2').textContent = t;
+};
+setInterval(tick, 1000); tick();
+
+function toast(m){
+  const t = $('toast'); t.textContent = m; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(()=>t.classList.remove('show'), 2200);
+}
+
+function ago(iso){
+  if(!iso) return '';
+  const s = (Date.now() - new Date(iso)) / 1000;
+  if (s < 3600) return Math.max(1, Math.round(s/60)) + 'm';
+  if (s < 86400) return Math.round(s/3600) + 'h';
+  return Math.round(s/86400) + 'd';
+}
+
+async function load(force){
+  $('msg').hidden = false;
+  $('msg').textContent = force ? 'refreshing…' : 'loading feed…';
+  try{
+    const r = await fetch('/xviewer/feed' + (force ? '?refresh=1' : ''));
+    const d = await r.json();
+    if(!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
+    posts = d.posts || [];
+    if(!posts.length) throw new Error('feed came back empty');
+    $('acct').textContent = '@' + d.account;
+    i = Math.min(i, posts.length - 1);
+    $('dots').innerHTML = posts.map(()=>'<i></i>').join('');
+    $('msg').hidden = true;
+    render();
+    toast(d.cached ? 'feed (cached)' : 'feed live from X');
+  }catch(e){
+    $('msg').hidden = false;
+    $('msg').innerHTML = 'feed unavailable<br><br><span style="color:#5d666e">' + e.message + '</span>';
+  }
+}
+
+function render(){
+  const p = posts[i]; if(!p) return;
+  $('who').textContent = p.author;
+  $('when').textContent = ago(p.ts);
+  $('text').textContent = p.text;
+  $('text').classList.remove('open');
+  $('likes').textContent = p.metrics.likes;
+  $('reposts').textContent = '↺ ' + p.metrics.reposts;
+  $('idx').textContent = (i+1) + '/' + posts.length;
+  $('heart').classList.toggle('on', !!p.liked);
+  const m = $('media'), nm = $('nomedia');
+  if(p.img){ m.src = p.img; m.hidden = false; nm.hidden = true; }
+  else { m.hidden = true; m.removeAttribute('src'); nm.hidden = false; }
+  [...$('dots').children].forEach((d,n)=>d.classList.toggle('on', n===i));
+}
+
+function go(d){
+  if(!posts.length) return;
+  i = (i + d + posts.length) % posts.length;
+  render();
+}
+
+async function toggleLike(){
+  const p = posts[i]; if(!p || busy) return;
+  busy = true;
+  const was = !!p.liked;
+  // Optimistic: flip immediately, revert if the backend disagrees.
+  p.liked = !was;
+  p.metrics.likes += was ? -1 : 1;
+  render();
+  $('heart').classList.add('pulse');
+  setTimeout(()=>$('heart').classList.remove('pulse'), 300);
+  try{
+    const r = await fetch('/xviewer/action', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({id:p.id, action: was ? 'unlike' : 'like'})
+    });
+    const d = await r.json();
+    if(!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
+    p.liked = d.liked;
+    toast(d.liked ? 'liked on X' : 'unliked on X');
+  }catch(e){
+    p.liked = was;                       // revert
+    p.metrics.likes += was ? 1 : -1;
+    toast('like failed — reverted');
+  }
+  render(); busy = false;
+}
+
+function show(which){
+  $('home').hidden = which !== 'home';
+  $('app').hidden  = which !== 'app';
+}
+
+$('openX').onclick = ()=> show('app');
+$('gohome').onclick = ()=> show('home');
+$('refresh').onclick = ()=> load(true);
+$('heart').onclick = toggleLike;
+$('text').onclick = e => e.currentTarget.classList.toggle('open');
+
+// Gestures. Horizontal = the app's own navigation. Upward from the bottom
+// edge = the launcher's home gesture, which the app must never consume.
+const panel = $('panel');
+let sx=0, sy=0, down=false;
+panel.addEventListener('pointerdown', e=>{ down=true; sx=e.offsetX; sy=e.offsetY; });
+panel.addEventListener('pointerup', e=>{
+  if(!down) return; down=false;
+  const dx = e.offsetX - sx, dy = e.offsetY - sy;
+  if (dy < -45 && Math.abs(dy) > Math.abs(dx) && sy > 448 - 90){ show('home'); return; }
+  if ($('app').hidden) return;
+  if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy)) go(dx < 0 ? 1 : -1);
+});
+
+addEventListener('keydown', e=>{
+  if (e.key === 'ArrowRight') go(1);
+  else if (e.key === 'ArrowLeft') go(-1);
+  else if (e.key.toLowerCase() === 'l') toggleLike();
+  else if (e.key === 'ArrowUp') show('home');
+  else if (e.key === 'Enter' && !$('home').hidden) show('app');
+});
+
+// Deep-link straight into the app, optionally at a post index: #app or #app-3.
+// Used by the screenshot/test path.
+const deep = location.hash.match(/^#app(?:-(\d+))?$/);
+if (deep){ show('app'); if (deep[1]) i = parseInt(deep[1], 10); }
+
+load(false);
+</script>
+</body>
+</html>

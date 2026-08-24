@@ -12,7 +12,7 @@
  * only tap target left and it lives in the bottom bar, clear of the drag.
  *
  * #198 rebuilt res/screens/home.json on the panelkit design system
- * (uikit/gen_xviewer_screen.py in DesktopShare's files/xviewer/) -- bigger
+ * (the uikit/gen_xviewer_screen.py generator, kept outside this repo) -- bigger
  * text, a real bottom "tools" bar (LIKE/VIEWS/COMMENTS), and prev/next
  * moved onto the media card itself as two big tap zones instead of a 40x36
  * corner glyph. This file's node paths were updated to match; every
