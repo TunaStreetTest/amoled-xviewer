@@ -16,13 +16,14 @@ scripts/run.sh sources them from the live cso-operator-app pod.
 
 import io
 import os
+import re
 import time
 import threading
 
 import requests
 import tweepy
 from flask import Flask, jsonify, request, send_file, send_from_directory
-from PIL import Image
+from PIL import Image, ImageDraw
 
 # Panel geometry -- Waveshare ESP32-S3-Touch-AMOLED-1.8 V2, CO5300.
 PANEL_W, PANEL_H = 368, 448
@@ -39,6 +40,21 @@ FEED_TTL = int(os.environ.get("XVIEWER_FEED_TTL", "120"))
 
 SIM_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "simulator")
 
+# Real X handles only -- letters, digits, underscore, max 15 (#236).
+_MENTION_RE = re.compile(r"@([A-Za-z0-9_]{1,15})")
+
+# Clip posts name the platform before the creator -- "@kick @N3onOnYT",
+# "@Twitch @theburntpeanut". The card wants the streamer's face, not the
+# platform's logo, so platform handles lose to any other mention in the post.
+# They still win over nothing: a post that names only a platform shows it
+# rather than falling back to our own avatar.
+_PLATFORM_HANDLES = {
+    "kick", "kick_clips", "kickstreaming",
+    "twitch", "twitchgaming",
+    "youtube", "youtubegaming",
+    "rumble", "tiktok", "x", "twitter",
+}
+
 app = Flask(__name__, static_folder=None)
 
 _lock = threading.Lock()
@@ -46,7 +62,9 @@ _cache = {"ts": 0.0, "posts": [], "error": None}
 _img_cache = {}          # tweet id -> pre-scaled JPEG bytes
 _liked = set()           # tweet ids known liked by us
 _me = {"id": None, "username": None, "name": None, "avatar": None}
-_profile_card = None     # composed 368x220 profile tile, JPEG bytes
+_avatar_cards = {}       # lowercased handle -> composed 368x220 card, JPEG bytes
+_avatar_failed = set()   # lowercased handle -> known-unresolvable/unfetchable (negative cache)
+_mention_avatars = {}    # lowercased handle -> profile_image_url, learned from feed includes
 
 
 def client():
@@ -102,8 +120,9 @@ def fetch_feed(force=False):
             id=me["id"],
             max_results=max(5, FEED_COUNT),
             tweet_fields=["created_at", "public_metrics", "attachments"],
-            expansions=["attachments.media_keys"],
+            expansions=["attachments.media_keys", "entities.mentions.username"],
             media_fields=["url", "preview_image_url", "type"],
+            user_fields=["profile_image_url", "username"],
             user_auth=True,
         )
 
@@ -114,12 +133,44 @@ def fetch_feed(force=False):
             if url:
                 media[m.media_key] = {"url": url, "type": m.type}
 
+        # Mentioned users ride along on this same call (#236) -- no second API
+        # call. Defensive: on an API tier that doesn't honour this expansion,
+        # `includes` simply has no "users" key and every mention falls through
+        # to the own-avatar fallback below, same as pre-#236 behaviour.
+        for u in inc.get("users", []) or []:
+            avatar = getattr(u, "profile_image_url", None)
+            uname = getattr(u, "username", None)
+            if avatar and uname:
+                _mention_avatars[uname.lower()] = avatar
+
         posts = []
         for t in (r.data or [])[:FEED_COUNT]:
             tid = str(t.id)
             keys = (t.data.get("attachments") or {}).get("media_keys") or []
             hit = next((media[k] for k in keys if k in media), None)
             pm = t.public_metrics or {}
+
+            # Precedence for the card image: post media wins outright; failing
+            # that, a resolvable @mention -- the streamer ahead of the platform
+            # they stream on; failing that, the account's own avatar (#236).
+            mention_handle = None
+            if not hit:
+                resolved = [h.lower() for h in _MENTION_RE.findall(t.text or "")
+                            if h.lower() in _mention_avatars]
+                mention_handle = next(
+                    (h for h in resolved if h not in _PLATFORM_HANDLES),
+                    resolved[0] if resolved else None,
+                )
+
+            if hit:
+                img = f"/xviewer/img/{tid}.jpg"
+            elif mention_handle:
+                img = f"/xviewer/img/avatar/{mention_handle}.jpg"
+            elif _me.get("avatar"):
+                img = "/xviewer/img/profile.jpg"
+            else:
+                img = None
+
             posts.append({
                 "id": tid,
                 "text": t.text,
@@ -133,15 +184,7 @@ def fetch_feed(force=False):
                     # tool bar shows it as the comments count (#198).
                     "replies": pm.get("reply_count", 0),
                 },
-                # A post with no media still gets a card: the account's own
-                # avatar, handed over as an ordinary `img` rather than as a
-                # separate profile fetch the device has to special-case. The
-                # device's plain image path is the one proven to work on the
-                # glass (2026-08-21: it downloaded a post photo happily while
-                # never once requesting the profile card), so the avatar rides
-                # that path instead of its own.
-                "img": (f"/xviewer/img/{tid}.jpg" if hit
-                        else ("/xviewer/img/profile.jpg" if _me.get("avatar") else None)),
+                "img": img,
                 "media_type": hit["type"] if hit else None,
                 "liked": tid in _liked,
                 "_src": hit["url"] if hit else None,
@@ -184,22 +227,15 @@ def _card_bytes(im):
     return buf.getvalue()
 
 
-@app.get("/xviewer/img/profile.jpg")
-def profile_img():
-    """The account's own avatar, composed into a card.
-
-    Most posts carry no media and the card is the biggest thing on the panel;
-    the profile picture is the honest thing to put there rather than a generic
-    placeholder. Composed once and held in memory -- it changes about never.
+def _compose_avatar_card(url):
+    """Fetch an avatar URL and compose it into a CARD_W x CARD_H card: a dark
+    #0e0e10 background with the avatar centred as a circle behind an #F96702
+    ring, rather than the avatar cropped edge-to-edge -- at 368x220 a square
+    photo stretched across the slot reads as a mistake, a framed portrait
+    reads as deliberate. Shared by the own-profile and mention-avatar routes
+    (#236); encoding itself is delegated to `_card_bytes` so all three image
+    routes hit the panel decoder's baseline-JPEG requirement the same way.
     """
-    global _profile_card
-    if _profile_card is not None:
-        return send_file(io.BytesIO(_profile_card), mimetype="image/jpeg")
-
-    me = whoami(client())
-    url = me.get("avatar")
-    if not url:
-        return jsonify({"error": "no profile image for this account"}), 404
     # X serves a 48px "_normal" crop by default; the original is far larger.
     full = url.replace("_normal.", "_400x400.")
 
@@ -209,14 +245,10 @@ def profile_img():
     raw.raise_for_status()
     avatar = Image.open(io.BytesIO(raw.content)).convert("RGB")
 
-    # A dark card with the avatar centred as a circle, rather than the avatar
-    # cropped edge-to-edge -- at 368x220 a square photo stretched across the
-    # slot reads as a mistake, a framed portrait reads as deliberate.
     card = Image.new("RGB", (CARD_W, CARD_H), (14, 14, 16))
     d = CARD_H - 36
     face = avatar.resize((d, d), Image.LANCZOS)
     mask = Image.new("L", (d, d), 0)
-    from PIL import ImageDraw
     ImageDraw.Draw(mask).ellipse((0, 0, d - 1, d - 1), fill=255)
     ring = Image.new("RGB", (d + 8, d + 8), (249, 103, 2))
     ring_mask = Image.new("L", (d + 8, d + 8), 0)
@@ -224,10 +256,58 @@ def profile_img():
     card.paste(ring, ((CARD_W - d - 8) // 2, 14), ring_mask)
     card.paste(face, ((CARD_W - d) // 2, 18), mask)
 
-    buf = io.BytesIO()
-    card.save(buf, "JPEG", quality=88, optimize=True, progressive=False)
-    _profile_card = buf.getvalue()
-    return send_file(io.BytesIO(_profile_card), mimetype="image/jpeg")
+    return _card_bytes(card)
+
+
+def _avatar_card_response(handle, resolve_url):
+    """Serve the composed avatar card for `handle`, cached by lowercased
+    handle. `resolve_url` is called only on a cache miss to get the avatar
+    URL (may return None/falsy to mean "unresolvable"). A handle that fails
+    to resolve or whose image fetch fails is remembered in `_avatar_failed`
+    so a typo or a suspended account costs work once, not on every request.
+    """
+    key = handle.lower()
+    if key in _avatar_cards:
+        return send_file(io.BytesIO(_avatar_cards[key]), mimetype="image/jpeg")
+    if key in _avatar_failed:
+        return jsonify({"error": "avatar unavailable"}), 404
+
+    url = resolve_url()
+    if not url:
+        _avatar_failed.add(key)
+        return jsonify({"error": "avatar unavailable"}), 404
+
+    try:
+        card = _compose_avatar_card(url)
+    except Exception as e:
+        app.logger.warning("avatar compose failed for @%s (%s)", key, type(e).__name__)
+        _avatar_failed.add(key)
+        return jsonify({"error": "avatar unavailable"}), 404
+
+    _avatar_cards[key] = card
+    return send_file(io.BytesIO(card), mimetype="image/jpeg")
+
+
+@app.get("/xviewer/img/profile.jpg")
+def profile_img():
+    """The account's own avatar, composed into a card.
+
+    Most posts carry no media and the card is the biggest thing on the panel;
+    the profile picture is the honest thing to put there rather than a generic
+    placeholder. Composed once and held in memory -- it changes about never.
+    """
+    me = whoami(client())
+    return _avatar_card_response(me["username"] or "", lambda: me.get("avatar"))
+
+
+@app.get("/xviewer/img/avatar/<handle>.jpg")
+def avatar_img(handle):
+    """A mentioned user's avatar, composed the same way as the own-profile
+    card. `handle` must have surfaced in a recent feed fetch's
+    entities.mentions.username expansion (#236) -- there is no on-demand
+    per-handle X API lookup here, by design (one upstream call per FEED_TTL).
+    """
+    return _avatar_card_response(handle, lambda: _mention_avatars.get(handle.lower()))
 
 
 @app.get("/xviewer/img/<tid>.jpg")
